@@ -4,7 +4,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Repository, ILike, In } from 'typeorm';
 import { File, Folder, User, SystemSetting, AccessRequest } from '../entities';
 import { FoldersService } from '../folders/folders.service';
 
@@ -329,5 +329,142 @@ export class FilesService {
 
     await this.fileRepository.softRemove(file);
   }
-}
 
+  async findFilesByFolderNameAndUserEmail(folderName: string, email?: string): Promise<File[]> {
+    const matchingFolders = await this.folderRepository.find({
+      where: { name: ILike(`%${folderName}%`) },
+    });
+    if (matchingFolders.length === 0) return [];
+
+    const folderIds = matchingFolders.map((f) => f.id);
+
+    if (email) {
+      const user = await this.fileRepository.manager.getRepository(User).findOne({
+        where: { email },
+        relations: ['role'],
+      });
+      if (user) {
+        const accessible: File[] = [];
+        for (const folderId of folderIds) {
+          const hasPermission = await this.foldersService.checkPermission(
+            user.id,
+            user.role_id,
+            folderId,
+            'read',
+          );
+          if (!hasPermission) continue;
+          const files = await this.fileRepository.find({
+            where: { folder_id: folderId },
+            relations: ['owner', 'owner.role'],
+            order: { created_at: 'DESC' },
+          });
+          const roleName = user.role?.name?.toLowerCase() || '';
+          const isRestricted = roleName.includes('dosen') || roleName.includes('tendik');
+          const filtered = isRestricted ? files.filter((f) => f.owner_id === user.id) : files;
+          accessible.push(...filtered);
+        }
+        return accessible;
+      }
+    }
+
+    return this.fileRepository.find({
+      where: { folder_id: In(folderIds) },
+      relations: ['owner'],
+      order: { created_at: 'DESC' },
+    });
+  }
+
+  /**
+   * Pencarian hierarkis:
+   * 1. Cari folder parent bernama seperti jenisLabel (misal "Indikator Kinerja Utama")
+   * 2. Di dalam folder itu, cari sub-folder yang namanya mengandung kode atau format "kode nama"
+   * 3. Kembalikan file dari sub-folder tersebut, difilter berdasarkan hak akses email
+   */
+  async findFilesByJenisKodeAndEmail(
+    jenisLabel: string,  // misal: "Indikator Kinerja Utama"
+    kode: string,        // misal: "1.1.1"
+    nama: string,        // misal: "Lulusan Tepat Waktu"
+    email?: string,
+  ): Promise<File[]> {
+    // Step 1: Cari folder parent yang namanya cocok dengan jenisLabel
+    const parentFolders = await this.folderRepository.find({
+      where: [
+        { name: ILike(`%${jenisLabel}%`), parent_id: null as any },
+        { name: ILike(`%${jenisLabel}%`) },
+      ],
+    });
+
+    if (parentFolders.length === 0) return [];
+
+    const parentIds = parentFolders.map((f) => f.id);
+
+    // Step 2: Cari sub-folder yang namanya cocok dengan "kode nama" atau mengandung kode
+    // Format yang dicari: "1.1.1 Lulusan Tepat Waktu" atau setidaknya mengandung kode "1.1.1"
+    const subFolderNamePattern = `${kode}%`; // mulai dari kode
+    const subFolders = await this.folderRepository
+      .createQueryBuilder('folder')
+      .where('folder.parent_id IN (:...parentIds)', { parentIds })
+      .andWhere(
+        '(folder.name ILIKE :exactPattern OR folder.name ILIKE :kodePattern)',
+        {
+          exactPattern: `${kode} ${nama}`,
+          kodePattern: `${kode}%`,
+        },
+      )
+      .andWhere('folder.deleted_at IS NULL')
+      .getMany();
+
+    if (subFolders.length === 0) {
+      // Fallback: cari berdasarkan kode saja di semua level
+      const fallbackFolders = await this.folderRepository.find({
+        where: { name: ILike(`${kode}%`) },
+      });
+      if (fallbackFolders.length === 0) return [];
+      const fallbackIds = fallbackFolders.map((f) => f.id);
+      return this._getFilesFromFolderIds(fallbackIds, email);
+    }
+
+    const subFolderIds = subFolders.map((f) => f.id);
+    return this._getFilesFromFolderIds(subFolderIds, email);
+  }
+
+  /**
+   * Helper: ambil file dari daftar folder ID, difilter berdasarkan hak akses user (via email)
+   */
+  private async _getFilesFromFolderIds(folderIds: string[], email?: string): Promise<File[]> {
+    if (email) {
+      const user = await this.fileRepository.manager.getRepository(User).findOne({
+        where: { email },
+        relations: ['role'],
+      });
+      if (user) {
+        const accessible: File[] = [];
+        for (const folderId of folderIds) {
+          const hasPermission = await this.foldersService.checkPermission(
+            user.id,
+            user.role_id,
+            folderId,
+            'read',
+          );
+          if (!hasPermission) continue;
+          const files = await this.fileRepository.find({
+            where: { folder_id: folderId },
+            relations: ['owner', 'owner.role'],
+            order: { created_at: 'DESC' },
+          });
+          const roleName = user.role?.name?.toLowerCase() || '';
+          const isRestricted = roleName.includes('dosen') || roleName.includes('tendik');
+          const filtered = isRestricted ? files.filter((f) => f.owner_id === user.id) : files;
+          accessible.push(...filtered);
+        }
+        return accessible;
+      }
+    }
+
+    return this.fileRepository.find({
+      where: { folder_id: In(folderIds) },
+      relations: ['owner'],
+      order: { created_at: 'DESC' },
+    });
+  }
+}
