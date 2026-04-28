@@ -4,7 +4,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, ILike, In } from 'typeorm';
+import { Repository, ILike, In, IsNull } from 'typeorm';
 import { File, Folder, User, SystemSetting, AccessRequest } from '../entities';
 import { FoldersService } from '../folders/folders.service';
 
@@ -330,6 +330,62 @@ export class FilesService {
     await this.fileRepository.softRemove(file);
   }
 
+  async findFilesInChildFolders(parentFolderId: string, email: string): Promise<File[]> {
+    const user = await this.fileRepository.manager.getRepository(User).findOne({
+      where: { email },
+      relations: ['role'],
+    });
+    if (!user) return [];
+
+    const childFolders = await this.folderRepository.find({
+      where: { parent_id: parentFolderId },
+    });
+
+    const roleName = user.role?.name?.toLowerCase() || '';
+    const isRestricted = roleName.includes('dosen') || roleName.includes('tendik');
+    const allFiles: File[] = [];
+
+    for (const child of childFolders) {
+      const hasPermission = await this.foldersService.checkPermission(
+        user.id,
+        user.role_id,
+        child.id,
+        'read',
+      );
+      if (!hasPermission) continue;
+      const files = await this.fileRepository.find({
+        where: { folder_id: child.id },
+        relations: ['owner', 'owner.role'],
+        order: { created_at: 'DESC' },
+      });
+      const filtered = isRestricted ? files.filter((f) => f.owner_id === user.id) : files;
+      allFiles.push(...filtered);
+    }
+
+    // Also include files directly in the parent folder
+    const hasParentPermission = await this.foldersService.checkPermission(
+      user.id,
+      user.role_id,
+      parentFolderId,
+      'read',
+    );
+    if (hasParentPermission) {
+      const directFiles = await this.fileRepository.find({
+        where: { folder_id: parentFolderId },
+        relations: ['owner', 'owner.role'],
+        order: { created_at: 'DESC' },
+      });
+      const filtered = isRestricted ? directFiles.filter((f) => f.owner_id === user.id) : directFiles;
+      allFiles.push(...filtered);
+    }
+
+    return allFiles;
+  }
+
+  async findByIdPublic(id: string): Promise<File | null> {
+    return this.fileRepository.findOne({ where: { id } });
+  }
+
   async findFilesByFolderNameAndUserEmail(folderName: string, email?: string): Promise<File[]> {
     const matchingFolders = await this.folderRepository.find({
       where: { name: ILike(`%${folderName}%`) },
@@ -375,96 +431,90 @@ export class FilesService {
   }
 
   /**
-   * Pencarian hierarkis:
-   * 1. Cari folder parent bernama seperti jenisLabel (misal "Indikator Kinerja Utama")
-   * 2. Di dalam folder itu, cari sub-folder yang namanya mengandung kode atau format "kode nama"
-   * 3. Kembalikan file dari sub-folder tersebut, difilter berdasarkan hak akses email
+   * Pencarian hierarkis via integration endpoint (@Public).
+   * 1. Cari folder root bernama seperti jenisLabel dengan parent_id = null
+   * 2. BFS untuk dapatkan semua descendant
+   * 3. Cari folder yang namanya diawali "kode " atau "kode-"
+   * 4. Kembalikan file dari sub-folder anak folder tersebut
+   *
+   * Tidak ada permission check di sini — endpoint ini @Public() dan dipanggil dari
+   * server ikupk-be yang sudah melakukan autentikasi JWT. ikupk-be akan memfilter
+   * file berdasarkan owner.
    */
   async findFilesByJenisKodeAndEmail(
-    jenisLabel: string,  // misal: "Indikator Kinerja Utama"
-    kode: string,        // misal: "1.1.1"
-    nama: string,        // misal: "Lulusan Tepat Waktu"
-    email?: string,
+    jenisLabel: string,
+    kode: string,
+    _nama: string,
+    _email?: string,
   ): Promise<File[]> {
-    // Step 1: Cari folder parent yang namanya cocok dengan jenisLabel
-    const parentFolders = await this.folderRepository.find({
-      where: [
-        { name: ILike(`%${jenisLabel}%`), parent_id: null as any },
-        { name: ILike(`%${jenisLabel}%`) },
-      ],
+    // Step 1: Cari folder root yang namanya cocok dengan jenisLabel (harus root, parent_id IS NULL)
+    const rootFolders = await this.folderRepository.find({
+      where: { name: ILike(`%${jenisLabel}%`), parent_id: IsNull() },
+      select: ['id', 'name', 'parent_id'],
+    });
+    if (rootFolders.length === 0) return [];
+
+    // Step 2: Load semua folder untuk navigasi hierarki
+    const allFolders = await this.folderRepository.find({
+      select: ['id', 'name', 'parent_id'],
     });
 
-    if (parentFolders.length === 0) return [];
-
-    const parentIds = parentFolders.map((f) => f.id);
-
-    // Step 2: Cari sub-folder yang namanya cocok dengan "kode nama" atau mengandung kode
-    // Format yang dicari: "1.1.1 Lulusan Tepat Waktu" atau setidaknya mengandung kode "1.1.1"
-    const subFolderNamePattern = `${kode}%`; // mulai dari kode
-    const subFolders = await this.folderRepository
-      .createQueryBuilder('folder')
-      .where('folder.parent_id IN (:...parentIds)', { parentIds })
-      .andWhere(
-        '(folder.name ILIKE :exactPattern OR folder.name ILIKE :kodePattern)',
-        {
-          exactPattern: `${kode} ${nama}`,
-          kodePattern: `${kode}%`,
-        },
-      )
-      .andWhere('folder.deleted_at IS NULL')
-      .getMany();
-
-    if (subFolders.length === 0) {
-      // Fallback: cari berdasarkan kode saja di semua level
-      const fallbackFolders = await this.folderRepository.find({
-        where: { name: ILike(`${kode}%`) },
-      });
-      if (fallbackFolders.length === 0) return [];
-      const fallbackIds = fallbackFolders.map((f) => f.id);
-      return this._getFilesFromFolderIds(fallbackIds, email);
-    }
-
-    const subFolderIds = subFolders.map((f) => f.id);
-    return this._getFilesFromFolderIds(subFolderIds, email);
-  }
-
-  /**
-   * Helper: ambil file dari daftar folder ID, difilter berdasarkan hak akses user (via email)
-   */
-  private async _getFilesFromFolderIds(folderIds: string[], email?: string): Promise<File[]> {
-    if (email) {
-      const user = await this.fileRepository.manager.getRepository(User).findOne({
-        where: { email },
-        relations: ['role'],
-      });
-      if (user) {
-        const accessible: File[] = [];
-        for (const folderId of folderIds) {
-          const hasPermission = await this.foldersService.checkPermission(
-            user.id,
-            user.role_id,
-            folderId,
-            'read',
-          );
-          if (!hasPermission) continue;
-          const files = await this.fileRepository.find({
-            where: { folder_id: folderId },
-            relations: ['owner', 'owner.role'],
-            order: { created_at: 'DESC' },
-          });
-          const roleName = user.role?.name?.toLowerCase() || '';
-          const isRestricted = roleName.includes('dosen') || roleName.includes('tendik');
-          const filtered = isRestricted ? files.filter((f) => f.owner_id === user.id) : files;
-          accessible.push(...filtered);
-        }
-        return accessible;
+    // Bangun map parent_id → [child_id]
+    const childrenMap = new Map<string, string[]>();
+    for (const f of allFolders) {
+      if (f.parent_id) {
+        const list = childrenMap.get(f.parent_id) ?? [];
+        list.push(f.id);
+        childrenMap.set(f.parent_id, list);
       }
     }
 
+    // Step 3: BFS dari root folder untuk dapatkan semua descendant
+    const descendantIds = new Set<string>();
+    const queue = rootFolders.map((f) => f.id);
+    while (queue.length > 0) {
+      const fid = queue.shift()!;
+      for (const childId of childrenMap.get(fid) ?? []) {
+        if (!descendantIds.has(childId)) {
+          descendantIds.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+
+    // Step 4: Cari folder yang namanya tepat dimulai dengan "kode " atau "kode-"
+    // Ini memastikan "1.1 Mendapat pekerjaan" cocok untuk kode "1.1",
+    // tapi "1.1.1 - < 6 Bulan" TIDAK cocok (sehingga tidak dobel).
+    const k = kode.toLowerCase();
+    const matchingFolders = allFolders.filter((f) => {
+      if (!descendantIds.has(f.id)) return false;
+      const n = f.name.toLowerCase();
+      return n === k || n.startsWith(k + ' ') || n.startsWith(k + '-');
+    });
+
+    if (matchingFolders.length === 0) return [];
+
+    // Step 5: Kumpulkan folder anak dari setiap folder yang cocok
+    // File berada di dalam sub-folder anak (level-2), bukan di folder itu sendiri
+    const targetFolderIdSet = new Set<string>();
+    for (const f of matchingFolders) {
+      const children = childrenMap.get(f.id) ?? [];
+      if (children.length > 0) {
+        children.forEach((c) => targetFolderIdSet.add(c));
+      } else {
+        targetFolderIdSet.add(f.id);
+      }
+    }
+
+    const targetFolderIds = [...targetFolderIdSet];
+    if (targetFolderIds.length === 0) return [];
+
+    // Step 6: Ambil semua file dari folder target beserta info owner
     return this.fileRepository.find({
-      where: { folder_id: In(folderIds) },
-      relations: ['owner'],
+      where: { folder_id: In(targetFolderIds) },
+      relations: ['owner', 'owner.role'],
       order: { created_at: 'DESC' },
     });
   }
+
 }

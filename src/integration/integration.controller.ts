@@ -1,4 +1,6 @@
-import { Controller, Get, Query, NotFoundException } from '@nestjs/common';
+import { Controller, Get, Query, Param, Res } from '@nestjs/common';
+import type { Response } from 'express';
+import * as fs from 'fs';
 import { FilesService } from '../files/files.service';
 import { FoldersService } from '../folders/folders.service';
 import { UsersService } from '../users/users.service';
@@ -73,7 +75,6 @@ export class IntegrationController {
     const user = await this.usersService.findByEmail(email);
     if (!user) return [];
 
-    // Check permission
     const hasPermission = await this.foldersService.checkPermission(
       user.id,
       user.role_id,
@@ -83,5 +84,43 @@ export class IntegrationController {
     if (!hasPermission) return [];
 
     return this.filesService.findAll(folderId, user);
+  }
+
+  /**
+   * GET /api/integration/files/in-children
+   * Mengambil semua file dari sub-folder langsung (level-2) dari folder yang dipilih.
+   * Digunakan untuk mengambil file dari level-2 children ketika user klik Input File di level-1.
+   */
+  @Get('files/in-children')
+  async getFilesInChildren(
+    @Query('parentFolderId') parentFolderId: string,
+    @Query('email') email: string,
+  ) {
+    if (!parentFolderId || !email) return [];
+    return this.filesService.findFilesInChildFolders(parentFolderId, email);
+  }
+
+  /**
+   * GET /api/integration/preview/:fileId
+   *
+   * Serve file secara langsung tanpa autentikasi — diakses oleh browser dari ikupk frontend.
+   * Aman karena file ID berupa UUID yang tidak bisa ditebak. Hanya untuk internal/LAN.
+   */
+  @Get('preview/:fileId')
+  async previewFile(
+    @Param('fileId') fileId: string,
+    @Res() res: Response,
+  ) {
+    const file = await this.filesService.findByIdPublic(fileId);
+    if (!file) return res.status(404).json({ error: 'File not found' });
+    if (!fs.existsSync(file.path)) return res.status(404).json({ error: 'File not on disk' });
+
+    const stat = fs.statSync(file.path);
+    res.writeHead(200, {
+      'Content-Length': stat.size,
+      'Content-Type': file.mime_type || 'application/octet-stream',
+      'Content-Disposition': `inline; filename="${encodeURIComponent(file.name)}"`,
+    });
+    fs.createReadStream(file.path).pipe(res);
   }
 }
